@@ -99,7 +99,8 @@ impl From<GetPdrError> for u8 {
 /// Position of the multipart GetPDR transfer in progress, if any.
 ///
 /// One transfer at a time, which DSP0248 clause 26.2.9 permits a responder to
-/// impose. Starting a new `GetFirstPart` abandons whatever was in flight.
+/// impose. Starting a new `GetFirstPart` abandons whatever was in flight,
+/// unless the request is refused.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdrTransferState {
     /// The handle the requester sent to start the transfer, which clause
@@ -126,6 +127,20 @@ impl Default for PdrTransferState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Refuses a cap that leaves no room for record data.
+///
+/// A zero cap makes every part empty, so a non-empty record would never
+/// complete: the requester would loop on GetNextPart, or fail the record
+/// change number check with the change number it could not read from the
+/// empty first part. An empty record still fits, as a `StartAndEnd` part
+/// with no data.
+fn refuse_zero_cap(record: &PdrRecord<'_>, max_chunk: usize) -> Result<(), GetPdrError> {
+    if max_chunk == 0 && !record.data.is_empty() {
+        return Err(GetPdrError::Base(PldmBaseCompletionCode::Error));
+    }
+    Ok(())
 }
 
 impl PdrTransferState {
@@ -166,7 +181,10 @@ impl PdrTransferState {
     /// carry, which Table 69 permits by letting a responder return fewer
     /// bytes than `requestCount` asks for. Without the cap a requester
     /// asking for more than the buffer holds would get no response at all.
-    /// See [`super::get_pdr::max_record_data_len`].
+    /// A `max_chunk` of zero leaves no room for record data, so a non-empty
+    /// record is refused with the generic error. See
+    /// [`super::get_pdr::max_record_data_len`], which returns zero for a
+    /// buffer no larger than the fixed response part plus the CRC byte.
     pub fn next_part<'a>(
         &mut self,
         request: &GetPdrRequest,
@@ -197,6 +215,9 @@ impl PdrTransferState {
 
         match operation {
             PlatformTransferOperationFlag::GetFirstPart => {
+                // Checked before `first_part`, which resets the state, so a
+                // transfer in progress survives the refusal.
+                refuse_zero_cap(record, max_chunk)?;
                 Ok(self.first_part(request, record, max_chunk))
             }
             PlatformTransferOperationFlag::GetNextPart => {
@@ -273,6 +294,9 @@ impl PdrTransferState {
                 GetPdrCompletionCode::InvalidRecordChangeNumber,
             ));
         }
+        // After the three checks above, so a stale or mismatched request
+        // keeps its command-specific code under a zero cap too.
+        refuse_zero_cap(record, max_chunk)?;
 
         let remaining = record.data.len().saturating_sub(self.offset);
         let taken = remaining
@@ -734,6 +758,173 @@ mod test {
             )
             .unwrap();
         assert_eq!(retry.record_data, &RECORD_DATA[4..8]);
+    }
+
+    #[test]
+    fn test_zero_chunk_keeps_a_transfer_already_in_progress() {
+        let mut state = PdrTransferState::new();
+        let record = record();
+        let first = state
+            .next_part(
+                &request(PlatformTransferOperationFlag::GetFirstPart, 0, 4, 0),
+                PdrRepositoryState::Available,
+                Some(&record),
+                UNBOUNDED_CHUNK,
+            )
+            .unwrap();
+
+        assert_eq!(
+            state.next_part(
+                &request(PlatformTransferOperationFlag::GetFirstPart, 0, 4, 0),
+                PdrRepositoryState::Available,
+                Some(&record),
+                0,
+            ),
+            Err(GetPdrError::Base(PldmBaseCompletionCode::Error))
+        );
+        // The refusal precedes the reset in first_part, so the requester can
+        // still fetch the part it was owed.
+        assert!(state.is_active());
+        let retry = state
+            .next_part(
+                &request(
+                    PlatformTransferOperationFlag::GetNextPart,
+                    first.next_data_transfer_handle,
+                    4,
+                    CHANGE_NUMBER,
+                ),
+                PdrRepositoryState::Available,
+                Some(&record),
+                UNBOUNDED_CHUNK,
+            )
+            .unwrap();
+        assert_eq!(retry.record_data, &RECORD_DATA[4..8]);
+    }
+
+    #[test]
+    fn test_zero_chunk_keeps_the_command_specific_codes() {
+        let mut state = PdrTransferState::new();
+        let record = record();
+        let first = state
+            .next_part(
+                &request(PlatformTransferOperationFlag::GetFirstPart, 0, 4, 0),
+                PdrRepositoryState::Available,
+                Some(&record),
+                UNBOUNDED_CHUNK,
+            )
+            .unwrap();
+
+        // A requester error outranks the responder's own sizing fault, so
+        // the requester learns what it can fix.
+        assert_eq!(
+            state.next_part(
+                &request(PlatformTransferOperationFlag::AcknowledgementOnly, 0, 4, 0),
+                PdrRepositoryState::Available,
+                Some(&record),
+                0,
+            ),
+            Err(GetPdrError::Command(
+                GetPdrCompletionCode::InvalidTransferOperationFlag
+            ))
+        );
+        assert_eq!(
+            state.next_part(
+                &request(
+                    PlatformTransferOperationFlag::GetNextPart,
+                    first.next_data_transfer_handle.wrapping_add(1),
+                    4,
+                    CHANGE_NUMBER,
+                ),
+                PdrRepositoryState::Available,
+                Some(&record),
+                0,
+            ),
+            Err(GetPdrError::Command(
+                GetPdrCompletionCode::InvalidDataTransferHandle
+            ))
+        );
+        let next = request(
+            PlatformTransferOperationFlag::GetNextPart,
+            first.next_data_transfer_handle,
+            4,
+            CHANGE_NUMBER,
+        );
+        let moved = PdrRecord {
+            record_handle: RECORD_HANDLE + 1,
+            ..record
+        };
+        assert_eq!(
+            state.next_part(&next, PdrRepositoryState::Available, Some(&moved), 0),
+            Err(GetPdrError::Command(
+                GetPdrCompletionCode::InvalidRecordHandle
+            ))
+        );
+        let changed = PdrRecord {
+            record_change_number: CHANGE_NUMBER + 1,
+            ..record
+        };
+        assert_eq!(
+            state.next_part(&next, PdrRepositoryState::Available, Some(&changed), 0),
+            Err(GetPdrError::Command(
+                GetPdrCompletionCode::InvalidRecordChangeNumber
+            ))
+        );
+    }
+
+    #[test]
+    fn test_zero_chunk_refuses_the_next_part_and_keeps_the_transfer() {
+        let mut state = PdrTransferState::new();
+        let record = record();
+        let first = state
+            .next_part(
+                &request(PlatformTransferOperationFlag::GetFirstPart, 0, 4, 0),
+                PdrRepositoryState::Available,
+                Some(&record),
+                UNBOUNDED_CHUNK,
+            )
+            .unwrap();
+        let next = request(
+            PlatformTransferOperationFlag::GetNextPart,
+            first.next_data_transfer_handle,
+            4,
+            CHANGE_NUMBER,
+        );
+
+        assert_eq!(
+            state.next_part(&next, PdrRepositoryState::Available, Some(&record), 0),
+            Err(GetPdrError::Base(PldmBaseCompletionCode::Error))
+        );
+        assert!(state.is_active());
+        let retry = state
+            .next_part(
+                &next,
+                PdrRepositoryState::Available,
+                Some(&record),
+                UNBOUNDED_CHUNK,
+            )
+            .unwrap();
+        assert_eq!(retry.record_data, &RECORD_DATA[4..8]);
+    }
+
+    #[test]
+    fn test_zero_chunk_still_transfers_an_empty_record_in_one_part() {
+        let mut state = PdrTransferState::new();
+        let empty = PdrRecord {
+            data: &[],
+            ..record()
+        };
+        let part = state
+            .next_part(
+                &request(PlatformTransferOperationFlag::GetFirstPart, 0, 64, 0),
+                PdrRepositoryState::Available,
+                Some(&empty),
+                0,
+            )
+            .unwrap();
+
+        assert_eq!(part.transfer_flag, PlatformTransferFlag::StartAndEnd);
+        assert!(part.record_data.is_empty());
+        assert!(!state.is_active());
     }
 
     #[test]
