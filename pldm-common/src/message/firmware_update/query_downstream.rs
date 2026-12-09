@@ -707,7 +707,7 @@ impl PldmCodec for GetDownstreamFirmwareParametersPortion {
 }
 
 /// Wrapper struct for PLDM timestamp representation
-#[derive(Debug, Clone, Copy, PartialEq, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, FromBytes, IntoBytes)]
 #[repr(C, packed)]
 pub struct PldmTimeStamp([u8; 8]);
 
@@ -736,7 +736,7 @@ impl PldmTimeStamp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, PartialEq, Default, FromBytes, IntoBytes)]
 #[repr(C, packed)]
 /// # Warning
 /// This struct is not a 1:1 representation of the PLDM spec,
@@ -815,6 +815,14 @@ impl DownstreamDeviceParameterTable {
 /// [PldmFirmwareString] needs a custom codec as well, so we cannot derive it here.
 impl PldmCodec for DownstreamDeviceParameterTable {
     fn encode(&self, buffer: &mut [u8]) -> Result<usize, crate::codec::PldmCodecError> {
+        if self.active_component_version_string.str_len as usize
+            > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN
+            || self.pending_component_version_string.str_len as usize
+                > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN
+        {
+            return Err(crate::codec::PldmCodecError::InvalidData);
+        }
+
         if buffer.len() < self.size() {
             return Err(crate::codec::PldmCodecError::BufferTooShort);
         }
@@ -1090,7 +1098,7 @@ impl PldmCodec for GetDownstreamFirmwareParametersResponse {
 }
 
 bitfield! {
-    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
     pub struct CapabilitiesDuringUpdate(u32);
     impl Debug;
     pub u32, reserved, _: 31, 5;
@@ -1584,6 +1592,22 @@ mod tests {
             RequestDownstreamDeviceUpdateResponse::decode(&buf[..8]),
             Err(PldmCodecError::BufferTooShort)
         );
+    }
+
+    #[test]
+    fn downstream_device_parameter_table_encode_rejects_long_version_string() {
+        for (active_len, pending_len) in [
+            (PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN + 1, 0),
+            (0, PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN + 1),
+            (u8::MAX as usize, u8::MAX as usize),
+        ] {
+            let mut table = DownstreamDeviceParameterTable::default();
+            table.active_component_version_string.str_len = active_len as u8;
+            table.pending_component_version_string.str_len = pending_len as u8;
+
+            let mut buf = [0u8; 1024];
+            assert_eq!(table.encode(&mut buf), Err(PldmCodecError::InvalidData));
+        }
     }
 
     #[test]
