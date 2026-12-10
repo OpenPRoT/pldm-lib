@@ -125,6 +125,10 @@ no_panic!(
     downstream_fw_params_response,
     query_downstream::GetDownstreamFirmwareParametersResponse
 );
+no_panic!(
+    downstream_update_response,
+    query_downstream::RequestDownstreamDeviceUpdateResponse
+);
 no_panic!(request_update_request, request_update::RequestUpdateRequest);
 no_panic!(
     request_update_response,
