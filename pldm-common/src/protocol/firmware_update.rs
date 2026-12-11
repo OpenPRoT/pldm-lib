@@ -395,6 +395,9 @@ impl PldmCodec for Descriptor {
     /// The descriptor_data field is variable-length, so we need to ensure that only the valid portion
     /// of the array is encoded, not all data of the fixed size array of length [DESCRIPTOR_DATA_MAX_LEN].
     fn encode(&self, buffer: &mut [u8]) -> Result<usize, PldmCodecError> {
+        if self.descriptor_length as usize > DESCRIPTOR_DATA_MAX_LEN {
+            return Err(PldmCodecError::InvalidData);
+        }
         if buffer.len() < self.codec_size_in_bytes() {
             return Err(PldmCodecError::BufferTooShort);
         }
@@ -477,7 +480,7 @@ bitfield! {
 }
 
 bitfield! {
-    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
     pub struct ComponentActivationMethods(u16);
     impl Debug;
     pub u16, reserved, _: 15, 8;
@@ -1024,6 +1027,32 @@ mod test {
         assert_eq!(
             &decoded_raw_descriptor.descriptor_data[..16],
             &raw_descriptor[4..20]
+        );
+    }
+
+    /// `descriptor_length` is a `pub` field settable without going through
+    /// `Descriptor::new`'s validation, so both directions must reject a value
+    /// exceeding `descriptor_data`'s fixed capacity with a codec error instead
+    /// of panicking on the slice index.
+    #[test]
+    fn test_descriptor_oversized_length_is_rejected_not_panicking() {
+        let oversized = Descriptor {
+            descriptor_type: DescriptorType::VendorDefined as u16,
+            descriptor_length: (DESCRIPTOR_DATA_MAX_LEN + 1) as u16,
+            descriptor_data: [0u8; DESCRIPTOR_DATA_MAX_LEN],
+        };
+        let mut buffer = [0u8; DESCRIPTOR_DATA_MAX_LEN + 8];
+        assert_eq!(
+            oversized.encode(&mut buffer),
+            Err(PldmCodecError::InvalidData)
+        );
+
+        let mut raw_descriptor = [0u8; DESCRIPTOR_DATA_MAX_LEN + 8];
+        raw_descriptor[0..2].copy_from_slice(&(DescriptorType::VendorDefined as u16).to_le_bytes());
+        raw_descriptor[2..4].copy_from_slice(&((DESCRIPTOR_DATA_MAX_LEN + 1) as u16).to_le_bytes());
+        assert_eq!(
+            Descriptor::decode(&raw_descriptor),
+            Err(PldmCodecError::InvalidData)
         );
     }
 

@@ -707,7 +707,7 @@ impl PldmCodec for GetDownstreamFirmwareParametersPortion {
 }
 
 /// Wrapper struct for PLDM timestamp representation
-#[derive(Debug, Clone, Copy, PartialEq, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, FromBytes, IntoBytes)]
 #[repr(C, packed)]
 pub struct PldmTimeStamp([u8; 8]);
 
@@ -736,7 +736,7 @@ impl PldmTimeStamp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, PartialEq, Default, FromBytes, IntoBytes)]
 #[repr(C, packed)]
 /// # Warning
 /// This struct is not a 1:1 representation of the PLDM spec,
@@ -815,6 +815,14 @@ impl DownstreamDeviceParameterTable {
 /// [PldmFirmwareString] needs a custom codec as well, so we cannot derive it here.
 impl PldmCodec for DownstreamDeviceParameterTable {
     fn encode(&self, buffer: &mut [u8]) -> Result<usize, crate::codec::PldmCodecError> {
+        if self.active_component_version_string.str_len as usize
+            > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN
+            || self.pending_component_version_string.str_len as usize
+                > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN
+        {
+            return Err(crate::codec::PldmCodecError::InvalidData);
+        }
+
         if buffer.len() < self.size() {
             return Err(crate::codec::PldmCodecError::BufferTooShort);
         }
@@ -1090,7 +1098,7 @@ impl PldmCodec for GetDownstreamFirmwareParametersResponse {
 }
 
 bitfield! {
-    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
     pub struct CapabilitiesDuringUpdate(u32);
     impl Debug;
     pub u32, reserved, _: 31, 5;
@@ -1170,7 +1178,7 @@ pldm_completion_code! {
     }
 }
 
-#[derive(Debug, Clone, FromBytes, IntoBytes, Immutable, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[repr(C, packed)]
 pub struct RequestDownstreamDeviceUpdateResponse {
     pub hdr: PldmMsgHeader<[u8; PLDM_MSG_HEADER_LEN]>,
@@ -1205,6 +1213,95 @@ impl RequestDownstreamDeviceUpdateResponse {
             pkg_data_command: pkg_data_command.into(),
             get_pkg_data_max_transfer_size,
         }
+    }
+}
+
+impl RequestDownstreamDeviceUpdateResponse {
+    const PKG_DATA_LIMITED: u8 = DDWillSendGetPackageDataCommand::FDPShouldObtainUALimited as u8;
+    const FIXED_LEN: usize = PLDM_MSG_HEADER_LEN
+        + size_of::<u8>() // completion_code
+        + size_of::<u16>() // downstream_device_metadata_length
+        + size_of::<u8>(); // pkg_data_command
+
+    fn encoded_len(&self) -> usize {
+        if self.pkg_data_command == Self::PKG_DATA_LIMITED {
+            Self::FIXED_LEN + size_of::<u16>()
+        } else {
+            Self::FIXED_LEN
+        }
+    }
+}
+
+impl PldmCodec for RequestDownstreamDeviceUpdateResponse {
+    fn encode(&self, buffer: &mut [u8]) -> Result<usize, PldmCodecError> {
+        let len = self.encoded_len();
+        if buffer.len() < len {
+            return Err(PldmCodecError::BufferTooShort);
+        }
+
+        let mut offset = 0;
+        self.hdr
+            .write_to(&mut buffer[offset..offset + PLDM_MSG_HEADER_LEN])
+            .map_err(|_| PldmCodecError::BufferTooShort)?;
+        offset += PLDM_MSG_HEADER_LEN;
+
+        buffer[offset] = self.completion_code;
+        offset += size_of::<u8>();
+
+        let metadata_len = self.downstream_device_metadata_length;
+        buffer[offset..offset + size_of::<u16>()].copy_from_slice(&metadata_len.to_le_bytes());
+        offset += size_of::<u16>();
+
+        buffer[offset] = self.pkg_data_command;
+        offset += size_of::<u8>();
+
+        if self.pkg_data_command == Self::PKG_DATA_LIMITED {
+            let max_size = self.get_pkg_data_max_transfer_size;
+            buffer[offset..offset + size_of::<u16>()].copy_from_slice(&max_size.to_le_bytes());
+            offset += size_of::<u16>();
+        }
+
+        Ok(offset)
+    }
+
+    fn decode(buffer: &[u8]) -> Result<Self, PldmCodecError> {
+        if buffer.len() < Self::FIXED_LEN {
+            return Err(PldmCodecError::BufferTooShort);
+        }
+
+        let mut offset = 0;
+        let hdr = PldmMsgHeader::<[u8; PLDM_MSG_HEADER_LEN]>::read_from_bytes(
+            &buffer[offset..offset + PLDM_MSG_HEADER_LEN],
+        )
+        .map_err(|_| PldmCodecError::InvalidData)?;
+        offset += PLDM_MSG_HEADER_LEN;
+
+        let completion_code = buffer[offset];
+        offset += size_of::<u8>();
+
+        let downstream_device_metadata_length =
+            u16::from_le_bytes([buffer[offset], buffer[offset + 1]]);
+        offset += size_of::<u16>();
+
+        let pkg_data_command = buffer[offset];
+        offset += size_of::<u8>();
+
+        let get_pkg_data_max_transfer_size = if pkg_data_command == Self::PKG_DATA_LIMITED {
+            if buffer.len() < offset + size_of::<u16>() {
+                return Err(PldmCodecError::BufferTooShort);
+            }
+            u16::from_le_bytes([buffer[offset], buffer[offset + 1]])
+        } else {
+            0
+        };
+
+        Ok(RequestDownstreamDeviceUpdateResponse {
+            hdr,
+            completion_code,
+            downstream_device_metadata_length,
+            pkg_data_command,
+            get_pkg_data_max_transfer_size,
+        })
     }
 }
 
@@ -1437,16 +1534,80 @@ mod tests {
             instance_id,
             RequestDownstreamDeviceUpdateCode::BaseCodes(PldmBaseCompletionCode::Success),
             256,
-            DDWillSendGetPackageDataCommand::FDPShouldObtainLearn,
+            DDWillSendGetPackageDataCommand::FDPShouldObtainUALimited,
             512,
         );
 
         let mut buffer_encode =
             [0u8; core::mem::size_of::<RequestDownstreamDeviceUpdateResponse>()];
-        resp.encode(&mut buffer_encode).unwrap();
+        let len = resp.encode(&mut buffer_encode).unwrap();
+        assert_eq!(len, 9);
 
-        let decoded = RequestDownstreamDeviceUpdateResponse::decode(&buffer_encode).unwrap();
+        let decoded = RequestDownstreamDeviceUpdateResponse::decode(&buffer_encode[..len]).unwrap();
         assert_eq!(resp, decoded);
+    }
+
+    #[test]
+    fn request_downstream_device_update_response_omits_max_size_unless_limited() {
+        for cmd in [
+            DDWillSendGetPackageDataCommand::FDPNoSupport,
+            DDWillSendGetPackageDataCommand::FDPShouldObtainLearn,
+        ] {
+            let resp = RequestDownstreamDeviceUpdateResponse::new(
+                0x01,
+                RequestDownstreamDeviceUpdateCode::BaseCodes(PldmBaseCompletionCode::Success),
+                256,
+                cmd,
+                512,
+            );
+            let mut buf = [0xAAu8; 16];
+            let len = resp.encode(&mut buf).unwrap();
+            assert_eq!(len, 7, "no GetPackageDataMaximumTransferSize on the wire");
+            assert_eq!(buf[len], 0xAA, "nothing written past the fixed fields");
+
+            let decoded = RequestDownstreamDeviceUpdateResponse::decode(&buf[..len]).unwrap();
+            let size = decoded.get_pkg_data_max_transfer_size;
+            assert_eq!(size, 0);
+            assert_eq!(decoded.pkg_data_command, resp.pkg_data_command);
+        }
+    }
+
+    #[test]
+    fn request_downstream_device_update_response_limited_needs_max_size() {
+        let resp = RequestDownstreamDeviceUpdateResponse::new(
+            0x01,
+            RequestDownstreamDeviceUpdateCode::BaseCodes(PldmBaseCompletionCode::Success),
+            0,
+            DDWillSendGetPackageDataCommand::FDPShouldObtainUALimited,
+            512,
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            resp.encode(&mut buf[..8]),
+            Err(PldmCodecError::BufferTooShort)
+        );
+        let len = resp.encode(&mut buf).unwrap();
+        assert_eq!(len, 9);
+        assert_eq!(
+            RequestDownstreamDeviceUpdateResponse::decode(&buf[..8]),
+            Err(PldmCodecError::BufferTooShort)
+        );
+    }
+
+    #[test]
+    fn downstream_device_parameter_table_encode_rejects_long_version_string() {
+        for (active_len, pending_len) in [
+            (PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN + 1, 0),
+            (0, PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN + 1),
+            (u8::MAX as usize, u8::MAX as usize),
+        ] {
+            let mut table = DownstreamDeviceParameterTable::default();
+            table.active_component_version_string.str_len = active_len as u8;
+            table.pending_component_version_string.str_len = pending_len as u8;
+
+            let mut buf = [0u8; 1024];
+            assert_eq!(table.encode(&mut buf), Err(PldmCodecError::InvalidData));
+        }
     }
 
     #[test]
