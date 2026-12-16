@@ -22,7 +22,7 @@ pub const PLDM_MSG_OFFSET: usize = 1;
 
 bitfield! {
     #[derive(Copy, Clone, PartialEq)]
-    pub struct MctpCommonHeader(u8);
+    pub struct MctpCommonHeader(pub u8);
     impl Debug;
     pub u8, ic, set_ic: 7, 7;
     pub u8, msg_type, set_msg_type: 6, 0;
