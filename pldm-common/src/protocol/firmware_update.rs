@@ -176,7 +176,7 @@ impl TryFrom<u8> for FirmwareDeviceState {
 
 bitfield! {
     #[derive(Clone, Copy, PartialEq, FromBytes, IntoBytes)]
-    pub struct UpdateOptionFlags(u32);
+    pub struct UpdateOptionFlags(pub u32);
     impl Debug;
     pub u32, reserved, _: 31, 3;
     pub u32, svn_delayed_update, set_svn_delayed_update: 2;
@@ -464,7 +464,7 @@ bitfield! {
     ///
     /// DSP0267, Table 20
     #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
-    pub struct FirmwareDeviceCapability(u32);
+    pub struct FirmwareDeviceCapability(pub u32);
     impl Debug;
     pub u32, reserved_0, _: 31, 10;
     pub u32, svn_update_support, set_svn_update_support: 9;
@@ -478,7 +478,7 @@ bitfield! {
 
 bitfield! {
     #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
-    pub struct ComponentActivationMethods(u16);
+    pub struct ComponentActivationMethods(pub u16);
     impl Debug;
     pub u16, reserved, _: 15, 8;
     pub u16, activate_pending_comp_image_set, set_activate_pending_comp_image_set: 7;

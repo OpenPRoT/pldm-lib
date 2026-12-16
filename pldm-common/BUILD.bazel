@@ -23,7 +23,7 @@ cargo_toml_env_vars(
 rust_library(
     name = "pldm_common",
     deps = [
-        "@rust_crates__bitfield-0.14.0//:bitfield",
+        "@rust_crates__bitfield-0.20.0//:bitfield",
         "@rust_crates__zerocopy-0.8.52//:zerocopy",
     ],
     compile_data = glob(
