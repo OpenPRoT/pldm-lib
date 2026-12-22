@@ -19,3 +19,4 @@ pub mod config;
 pub mod control_context;
 pub mod error;
 pub mod firmware_device;
+pub mod platform;

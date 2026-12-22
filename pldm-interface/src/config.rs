@@ -15,8 +15,9 @@
 use crate::control_context::ProtocolCapability;
 use pldm_common::protocol::base::{PldmControlCmd, PldmSupportedType};
 use pldm_common::protocol::firmware_update::{FwUpdateCmd, PldmFdTime};
+use pldm_common::protocol::platform::PldmPlatformCmd;
 
-pub const PLDM_PROTOCOL_CAP_COUNT: usize = 2;
+pub const PLDM_PROTOCOL_CAP_COUNT: usize = 3;
 pub const FD_MAX_XFER_SIZE: usize = 512; // Arbitrary limit and change as needed.
 pub const DEFAULT_FD_T1_TIMEOUT: PldmFdTime = 120000; // FD_T1 update mode idle timeout, range is [60s, 120s].
 pub const DEFAULT_FD_T2_RETRY_TIME: PldmFdTime = 5000; // FD_T2 retry request for firmware data, range is [1s, 5s].
@@ -56,4 +57,19 @@ pub static PLDM_PROTOCOL_CAPABILITIES: [ProtocolCapability<'static>; PLDM_PROTOC
             FwUpdateCmd::UpdateSecurityRevision as u8,
         ],
     },
+    ProtocolCapability {
+        pldm_type: PldmSupportedType::Platform,
+        protocol_version: 0xF1F3F000, // "1.3.0"
+        // Lists only the commands `process_platform_cmd` handles.
+        supported_commands: &PLATFORM_SUPPORTED_COMMANDS,
+    },
+];
+
+/// The Type 2 commands the dispatch answers, DSP0248 Table 110.
+///
+/// Named rather than inlined so a test can check that every declared command
+/// is answered.
+pub static PLATFORM_SUPPORTED_COMMANDS: [u8; 2] = [
+    PldmPlatformCmd::GetPdrRepositoryInfo as u8,
+    PldmPlatformCmd::GetPdr as u8,
 ];
