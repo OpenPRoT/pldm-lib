@@ -199,7 +199,7 @@ impl TryFrom<u8> for TransferRespFlag {
 bitfield! {
     #[repr(C)]
     #[derive(Copy, Clone, FromBytes, IntoBytes, Immutable, PartialEq, Default)]
-    pub struct PldmMsgHeader([u8]);
+    pub struct PldmMsgHeader(pub [u8]);
     impl Debug;
     pub u8, instance_id, set_instance_id: 4, 0;
     pub u8, reserved, _: 5, 5;

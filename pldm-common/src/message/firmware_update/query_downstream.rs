@@ -54,7 +54,7 @@ impl QueryDownstreamDevicesRequest {
 
 bitfield! {
     #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
-    pub struct QueryDownstreamDevicesCapability(u32);
+    pub struct QueryDownstreamDevicesCapability(pub u32);
     impl Debug;
     pub u32, reserved, _: 31, 3;
     pub u32, update_simultaneous, set_update_simultaneous: 2;
@@ -1091,7 +1091,7 @@ impl PldmCodec for GetDownstreamFirmwareParametersResponse {
 
 bitfield! {
     #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
-    pub struct CapabilitiesDuringUpdate(u32);
+    pub struct CapabilitiesDuringUpdate(pub u32);
     impl Debug;
     pub u32, reserved, _: 31, 5;
     pub u32, component_security_level_latest, set_component_security_level_latest: 4;
