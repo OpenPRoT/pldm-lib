@@ -477,6 +477,28 @@ bitfield! {
 }
 
 bitfield! {
+    /// CapabilitiesDuringUpdate of a single component.
+    ///
+    /// DSP0267 1.3.0, Table 19. The bits differ from the device-wide
+    /// [`FirmwareDeviceCapability`].
+    #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
+    pub struct ComponentCapability(pub u32);
+    impl Debug;
+    pub u32, reserved_0, _: 31, 5;
+    /// The active image's security revision number is not at the latest level.
+    /// Only valid if `svn_update_support` is also set.
+    pub u32, svn_not_latest, set_svn_not_latest: 4;
+    /// The UA may request a security revision number update.
+    pub u32, svn_update_support, set_svn_update_support: 3;
+    /// The component does not allow a downgrade to an older version.
+    pub u32, downgrade_restriction, set_downgrade_restriction: 2;
+    pub u32, reserved_1, _: 1;
+    /// The image is applied during transfer, so the apply step completes
+    /// immediately.
+    pub u32, auto_apply, set_auto_apply: 0;
+}
+
+bitfield! {
     #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
     pub struct ComponentActivationMethods(pub u16);
     impl Debug;
@@ -702,7 +724,7 @@ pub struct ComponentParameterEntryFixed {
     pub pending_comp_ver_str_len: u8,
     pub pending_comp_release_date: [u8; PLDM_FWUP_COMPONENT_RELEASE_DATA_LEN],
     pub comp_activation_methods: ComponentActivationMethods,
-    pub capabilities_during_update: FirmwareDeviceCapability,
+    pub capabilities_during_update: ComponentCapability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -729,7 +751,7 @@ impl Default for ComponentParameterEntry {
                 pending_comp_ver_str_len: 0,
                 pending_comp_release_date: [0; PLDM_FWUP_COMPONENT_RELEASE_DATA_LEN],
                 comp_activation_methods: ComponentActivationMethods(0),
-                capabilities_during_update: FirmwareDeviceCapability(0),
+                capabilities_during_update: ComponentCapability(0),
             },
             active_comp_ver_str: [0; PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN],
             pending_comp_ver_str: None,
@@ -745,7 +767,7 @@ impl ComponentParameterEntry {
         active_firmware_version: &PldmFirmwareVersion,
         pending_firmware_version: &PldmFirmwareVersion,
         comp_activation_methods: ComponentActivationMethods,
-        capabilities_during_update: FirmwareDeviceCapability,
+        capabilities_during_update: ComponentCapability,
     ) -> Self {
         ComponentParameterEntry {
             comp_param_entry_fixed: ComponentParameterEntryFixed {
@@ -1038,7 +1060,7 @@ mod test {
             PldmFirmwareVersion::new(0x87654321, &pending_firmware_string, Some("20250213"));
 
         let comp_activation_methods = ComponentActivationMethods(0x0001);
-        let capabilities_during_update = FirmwareDeviceCapability(0x0010);
+        let capabilities_during_update = ComponentCapability(0x0018);
 
         let component_parameter_entry = ComponentParameterEntry::new(
             ComponentClassification::Firmware,
@@ -1058,6 +1080,48 @@ mod test {
         let active_fw_ver = component_parameter_entry.get_active_fw_ver();
         assert_eq!(active_firmware_string, active_fw_ver);
         assert!(active_firmware_string < pending_firmware_string);
+    }
+
+    #[test]
+    fn test_component_capability_wire_bits() {
+        // DSP0267 1.3.0, Table 19
+        let mut cap = ComponentCapability::default();
+        cap.set_auto_apply(true);
+        assert_eq!(cap.0, 1 << 0);
+
+        let mut cap = ComponentCapability::default();
+        cap.set_downgrade_restriction(true);
+        assert_eq!(cap.0, 1 << 2);
+
+        let mut cap = ComponentCapability::default();
+        cap.set_svn_update_support(true);
+        assert_eq!(cap.0, 1 << 3);
+
+        let mut cap = ComponentCapability::default();
+        cap.set_svn_not_latest(true);
+        assert_eq!(cap.0, 1 << 4);
+    }
+
+    #[test]
+    fn test_component_parameter_entry_capability_on_wire() {
+        let mut cap = ComponentCapability::default();
+        cap.set_svn_update_support(true);
+        let mut entry = ComponentParameterEntry::default();
+        entry.comp_param_entry_fixed.capabilities_during_update = cap;
+
+        // The capabilities are the last field of the fixed part.
+        let end = core::mem::size_of::<ComponentParameterEntryFixed>();
+        let mut buffer = [0u8; 512];
+        entry.encode(&mut buffer).unwrap();
+        assert_eq!(buffer[end - 4..end], [0x08, 0, 0, 0]);
+
+        buffer[end - 4] = 0x18;
+        let decoded = ComponentParameterEntry::decode(&buffer).unwrap();
+        let cap = decoded.comp_param_entry_fixed.capabilities_during_update;
+        assert!(cap.svn_update_support());
+        assert!(cap.svn_not_latest());
+        assert!(!cap.downgrade_restriction());
+        assert!(!cap.auto_apply());
     }
 
     #[test]
