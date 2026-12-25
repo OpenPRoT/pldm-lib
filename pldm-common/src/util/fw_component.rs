@@ -87,8 +87,8 @@ impl FirmwareComponent {
 mod test {
     use super::*;
     use crate::protocol::firmware_update::{
-        ComponentActivationMethods, ComponentClassification, ComponentParameterEntry,
-        FirmwareDeviceCapability, PldmFirmwareVersion,
+        ComponentActivationMethods, ComponentCapability, ComponentClassification,
+        ComponentParameterEntry, FirmwareDeviceCapability, PldmFirmwareVersion,
     };
 
     fn construct_firmware_params() -> FirmwareParameters {
@@ -100,6 +100,7 @@ mod test {
             PldmFirmwareVersion::new(0x87654321, &pending_firmware_string, Some("20250213"));
         let comp_activation_methods = ComponentActivationMethods(0x0001);
         let capabilities_during_update = FirmwareDeviceCapability(0x0010);
+        let component_capabilities = ComponentCapability(0x0018);
         let component_parameter_entry = ComponentParameterEntry::new(
             ComponentClassification::Firmware,
             0x0001,
@@ -107,7 +108,7 @@ mod test {
             &active_firmware_version,
             &pending_firmware_version,
             comp_activation_methods,
-            capabilities_during_update,
+            component_capabilities,
         );
 
         const COMP_COUNT: usize = 8;
