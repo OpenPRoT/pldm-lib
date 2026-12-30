@@ -61,7 +61,8 @@ use pldm_common::message::firmware_update::request_fw_data::{
 };
 use pldm_common::message::firmware_update::verify_complete::{VerifyCompleteRequest, VerifyResult};
 use pldm_common::protocol::base::{
-    PldmBaseCompletionCode, PldmMsgHeader, PldmMsgType, TransferRespFlag,
+    PldmBaseCompletionCode, PldmMsgHeader, PldmMsgType, PldmSupportedType, TransferRespFlag,
+    PLDM_FAILURE_RESP_LEN,
 };
 use pldm_common::protocol::firmware_update::{
     ComponentActivationMethods, ComponentClassification, ComponentCompatibilityResponse,
@@ -874,6 +875,21 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
         let rsp_header =
             PldmMsgHeader::<[u8; 3]>::decode(payload).map_err(MsgHandlerError::Codec)?;
         let (cmd_code, instance_id) = (rsp_header.cmd_code(), rsp_header.instance_id());
+
+        // Only a firmware update response (Rq = 0, D = 0) that carries at
+        // least its completion code can answer the outstanding request.
+        // Check before refreshing T1, so other traffic does not keep the
+        // update alive.
+        if rsp_header.is_request()
+            || rsp_header.datagram() != 0
+            || !rsp_header.is_hdr_ver_valid()
+            || rsp_header.pldm_type() != PldmSupportedType::FwUpdate as u8
+        {
+            return Err(MsgHandlerError::FdInitiatorModeError);
+        }
+        if payload.len() < PLDM_FAILURE_RESP_LEN {
+            return Err(MsgHandlerError::Codec(PldmCodecError::BufferTooShort));
+        }
 
         let fd_req = self.internal.get_fd_req();
         if fd_req.state != FdReqState::Sent
@@ -2151,6 +2167,51 @@ mod tests {
         // The cancelled request is gone: a late UA response to it must be
         // rejected by handle_response's Sent + instance-id guard.
         assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
+    }
+
+    #[test]
+    fn test_handle_response_rejects_non_response_messages() {
+        use pldm_common::message::firmware_update::transfer_complete::TransferCompleteResponse;
+
+        let mut fd_ctx = new_test_fd_ctx();
+        fd_ctx.internal.set_fd_state(FirmwareDeviceState::Download);
+        fd_ctx.internal.set_fd_req(
+            FdReqState::Sent,
+            true,
+            Some(TransferResult::TransferSuccess as u8),
+            Some(0x03),
+            Some(FwUpdateCmd::TransferComplete as u8),
+            Some(0),
+        );
+        fd_ctx.internal.set_fd_t1_update_ts(0);
+
+        let mut good = [0u8; PLDM_FAILURE_RESP_LEN];
+        TransferCompleteResponse::new(0x03, PldmBaseCompletionCode::Success as u8)
+            .encode(&mut good)
+            .unwrap();
+
+        // A request with the instance id and command of the pending request.
+        let mut request = good;
+        request[0] |= 0x80;
+        // A response under another PLDM type.
+        let mut wrong_type = good;
+        wrong_type[1] = PldmSupportedType::Base as u8;
+        let rejected: [&[u8]; 3] = [&request, &wrong_type, &good[..PLDM_FAILURE_RESP_LEN - 1]];
+        for msg in rejected {
+            let mut msg_buf = [0u8; PLDM_FAILURE_RESP_LEN];
+            msg_buf[..msg.len()].copy_from_slice(msg);
+            assert!(fd_ctx.handle_response(&mut msg_buf[..msg.len()]).is_err());
+            assert_eq!(
+                fd_ctx.internal.get_fd_state(),
+                FirmwareDeviceState::Download
+            );
+            assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Sent);
+            assert_eq!(fd_ctx.internal.get_fd_t1_update_ts(), 0);
+        }
+
+        // The real response still moves the FD on to Verify.
+        fd_ctx.handle_response(&mut good).unwrap();
+        assert_eq!(fd_ctx.internal.get_fd_state(), FirmwareDeviceState::Verify);
     }
 
     // Sends one ActivatePendingComponentImage request and returns the response
