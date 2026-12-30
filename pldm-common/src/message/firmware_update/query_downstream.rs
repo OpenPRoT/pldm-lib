@@ -476,27 +476,23 @@ impl Iterator for DownstreamDevice<'_> {
             return None;
         }
 
-        // Read the descriptor length while skipping the type field
-        let descriptor_length = u16::read_from_bytes(
-            &self.downstream_descriptors
-                [self._iter_offset + size_of::<u16>()..self._iter_offset + size_of::<u16>() * 2],
-        )
-        .ok()? as usize;
+        // Read the descriptor length while skipping the type field. The
+        // descriptors may come off the wire, so they can hold fewer bytes
+        // than downstream_descriptor_count promises.
+        let descriptor_length =
+            u16::read_from_bytes(self.downstream_descriptors.get(
+                self._iter_offset + size_of::<u16>()..self._iter_offset + size_of::<u16>() * 2,
+            )?)
+            .ok()? as usize;
 
-        // check bounds
-        if self._iter_offset + size_of::<u16>() * 2 + descriptor_length
-            > self.downstream_descriptors.len()
-        {
-            return None;
-        }
-
+        let descriptor_end = self._iter_offset + size_of::<u16>() * 2 + descriptor_length;
         let descriptor = Descriptor::decode(
-            &self.downstream_descriptors
-                [self._iter_offset..self._iter_offset + 2 * size_of::<u16>() + descriptor_length],
+            self.downstream_descriptors
+                .get(self._iter_offset..descriptor_end)?,
         )
         .ok()?;
 
-        self._iter_offset += size_of::<u16>() * 2 + descriptor_length;
+        self._iter_offset = descriptor_end;
         self._iter_dev_count += 1;
 
         Some(descriptor)
@@ -1476,6 +1472,33 @@ mod tests {
         let bytes_written = downstream_device.encode(&mut buffer).unwrap();
         let decoded = DownstreamDevice::decode(&buffer[..bytes_written]).unwrap();
         assert_eq!(downstream_device, decoded);
+    }
+
+    #[test]
+    fn test_downstream_device_iterator_stops_at_short_descriptors() {
+        // One descriptor promised, no descriptor bytes.
+        let mut device = DownstreamDevice::decode(&[0x00, 0x00, 0x01]).unwrap();
+        assert!(device.next().is_none());
+
+        // Two descriptors promised, one whole descriptor and the first byte
+        // of the next one's type field.
+        let descriptor = Descriptor {
+            descriptor_type: DescriptorType::VendorDefined as u16,
+            descriptor_length: 2,
+            descriptor_data: [0u8; 64],
+        };
+        let mut buffer = [0u8; 16];
+        buffer[2] = 2;
+        let len = 3 + descriptor.encode(&mut buffer[3..]).unwrap();
+        let mut device = DownstreamDevice::decode(&buffer[..len + 1]).unwrap();
+        assert_eq!(device.next(), Some(descriptor));
+        assert!(device.next().is_none());
+
+        // The second descriptor's header is there, its data is not.
+        buffer[len..len + 4].copy_from_slice(&[0xff, 0xff, 0x02, 0x00]);
+        let mut device = DownstreamDevice::decode(&buffer[..len + 4]).unwrap();
+        assert_eq!(device.next(), Some(descriptor));
+        assert!(device.next().is_none());
     }
 
     #[test]
