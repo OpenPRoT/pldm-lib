@@ -2153,6 +2153,41 @@ mod tests {
         assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
     }
 
+    #[test]
+    fn test_generate_initiator_request_counts_mctp_header() {
+        use crate::cmd_interface::CmdInterface;
+        use pldm_common::util::mctp_transport::PLDM_MSG_OFFSET;
+
+        let mut cmd = CmdInterface::new(&[], new_test_fd_ctx());
+        cmd.fd_ctx
+            .internal
+            .set_fd_state(FirmwareDeviceState::Download);
+        cmd.fd_ctx.internal.set_component(&FirmwareComponent {
+            comp_image_size: Some(0x1000),
+            ..Default::default()
+        });
+        cmd.fd_ctx
+            .internal
+            .set_fd_req(FdReqState::Ready, false, None, None, None, None);
+
+        let mut msg_buf = [0u8; 256];
+        let len = cmd
+            .generate_initiator_request(&mut msg_buf)
+            .unwrap()
+            .unwrap();
+
+        // The length covers the MCTP message-type byte and the whole
+        // RequestFirmwareData request behind it, so a caller sending
+        // msg_buf[..len] does not drop the last byte of the request.
+        assert_eq!(
+            len,
+            PLDM_MSG_OFFSET + core::mem::size_of::<RequestFirmwareDataRequest>()
+        );
+        let req = RequestFirmwareDataRequest::decode(&msg_buf[PLDM_MSG_OFFSET..len]).unwrap();
+        assert_eq!({ req.offset }, 0);
+        assert_eq!({ req.length }, 32);
+    }
+
     // Sends one ActivatePendingComponentImage request and returns the response
     // length, completion code and estimated time.
     fn activate_pending_component_image(ops: &'static TestFdOps) -> (usize, u8, u16) {
