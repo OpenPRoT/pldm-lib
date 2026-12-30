@@ -56,12 +56,20 @@ impl FirmwareComponent {
         &self,
         fw_params: &FirmwareParameters,
     ) -> ComponentResponseCode {
-        if let Some(entry) = fw_params.comp_param_table.iter().find(|entry| {
-            entry.comp_param_entry_fixed.comp_classification == self.comp_classification
-                && entry.comp_param_entry_fixed.comp_identifier == self.comp_identifier
-                && entry.comp_param_entry_fixed.comp_classification_index
-                    == self.comp_classification_index
-        }) {
+        // Slots at and above comp_count are unpopulated defaults, not
+        // components of this device.
+        let comp_count = fw_params.params_fixed.comp_count as usize;
+        if let Some(entry) = fw_params
+            .comp_param_table
+            .iter()
+            .take(comp_count)
+            .find(|entry| {
+                entry.comp_param_entry_fixed.comp_classification == self.comp_classification
+                    && entry.comp_param_entry_fixed.comp_identifier == self.comp_identifier
+                    && entry.comp_param_entry_fixed.comp_classification_index
+                        == self.comp_classification_index
+            })
+        {
             if self.comp_comparison_stamp
                 == entry.comp_param_entry_fixed.active_comp_comparison_stamp
             {
@@ -201,6 +209,33 @@ mod test {
             0x05,
             0x12345680,
             PldmFirmwareString::new("UTF-8", "mcu-runtime-1.0").unwrap(),
+            None,
+            None,
+        );
+        assert_eq!(
+            comp.evaluate_update_eligibility(&fw_params),
+            ComponentResponseCode::CompNotSupported
+        );
+    }
+
+    #[test]
+    fn test_unpopulated_slots_are_not_supported() {
+        let full = construct_firmware_params();
+        let fw_params = FirmwareParameters::new(
+            FirmwareDeviceCapability(0x0010),
+            1,
+            &PldmFirmwareString::new("UTF-8", "mcu-runtime-1.0").unwrap(),
+            &PldmFirmwareString::new("UTF-8", "mcu-runtime-1.5").unwrap(),
+            &full.comp_param_table[..1],
+        );
+
+        // Matches the all-zero default in the slots past comp_count.
+        let comp = FirmwareComponent::new(
+            0,
+            0,
+            0,
+            1,
+            PldmFirmwareString::new("UTF-8", "mcu-runtime-9.9").unwrap(),
             None,
             None,
         );
