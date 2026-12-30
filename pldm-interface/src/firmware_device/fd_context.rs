@@ -579,6 +579,12 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
             );
         }
 
+        // Decode the request message
+        let req = match CancelUpdateComponentRequest::decode(payload) {
+            Ok(req) => req,
+            Err(e) => return generate_failure_response(payload, decode_failure_code(e)),
+        };
+
         let fd_state = self.internal.get_fd_state();
         let should_cancel = match fd_state {
             FirmwareDeviceState::Download | FirmwareDeviceState::Verify => true,
@@ -599,13 +605,15 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
             self.ops
                 .cancel_update_component(&self.internal.get_component())
                 .map_err(MsgHandlerError::FdOps)?;
+            // Drop the cancelled operation's request. Left in place, GetStatus
+            // would report it from ReadyXfer, and handle_response would accept
+            // a late UA response to it.
+            self.internal
+                .set_fd_req(FdReqState::Unused, false, None, None, None, None);
+            // Set FD state to 'ReadyTransfer'
+            self.internal.set_fd_state(FirmwareDeviceState::ReadyXfer);
         }
 
-        // Decode the request message
-        let req = match CancelUpdateComponentRequest::decode(payload) {
-            Ok(req) => req,
-            Err(e) => return generate_failure_response(payload, decode_failure_code(e)),
-        };
         let completion_code = if should_cancel {
             PldmBaseCompletionCode::Success as u8
         } else {
@@ -614,19 +622,16 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
 
         let resp = CancelUpdateComponentResponse::new(req.hdr.instance_id(), completion_code);
         match resp.encode(payload) {
-            Ok(bytes) => {
-                if should_cancel {
-                    // Set FD state to 'ReadyTransfer'
-                    self.internal.set_fd_state(FirmwareDeviceState::ReadyXfer);
-                }
-                Ok(bytes)
-            }
+            Ok(bytes) => Ok(bytes),
             Err(_) => {
                 generate_failure_response(payload, PldmBaseCompletionCode::InvalidLength as u8)
             }
         }
     }
 
+    /// Answers `CancelUpdate`, which ends update mode from any update mode
+    /// state (DSP0267, CancelUpdate). The platform is only asked to cancel
+    /// a component operation that is still in progress.
     pub fn cancel_update_rsp(&mut self, payload: &mut [u8]) -> Result<usize, MsgHandlerError> {
         // If FD is not in update mode, return 'NOT_IN_UPDATE_MODE' completion code
         if !self.internal.is_update_mode() {
@@ -638,6 +643,12 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
 
         // Set timestamp for FD T1 timeout
         self.set_fd_t1_ts();
+
+        // Decode the request message
+        let req = match CancelUpdateRequest::decode(payload) {
+            Ok(req) => req,
+            Err(e) => return generate_failure_response(payload, decode_failure_code(e)),
+        };
 
         let fd_state = self.internal.get_fd_state();
         let should_cancel = match fd_state {
@@ -655,17 +666,11 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
                 .cancel_update_component(&self.internal.get_component())
                 .map_err(MsgHandlerError::FdOps)?;
         }
-
-        // Decode the request message
-        let req = match CancelUpdateRequest::decode(payload) {
-            Ok(req) => req,
-            Err(e) => return generate_failure_response(payload, decode_failure_code(e)),
-        };
-        let completion_code = if should_cancel {
-            PldmBaseCompletionCode::Success as u8
-        } else {
-            PldmBaseCompletionCode::Error as u8
-        };
+        // As in CancelUpdateComponent, drop the cancelled operation's request.
+        self.internal
+            .set_fd_req(FdReqState::Unused, false, None, None, None, None);
+        // Set FD state to 'Idle'
+        self.internal.set_fd_idle(GetStatusReasonCode::CancelUpdate);
 
         let (non_functioning_component_indication, non_functioning_component_bitmap) = self
             .ops
@@ -674,19 +679,13 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
 
         let resp = CancelUpdateResponse::new(
             req.hdr.instance_id(),
-            completion_code,
+            PldmBaseCompletionCode::Success as u8,
             non_functioning_component_indication,
             non_functioning_component_bitmap,
         );
 
         match resp.encode(payload) {
-            Ok(bytes) => {
-                if should_cancel {
-                    // Set FD state to 'Idle'
-                    self.internal.set_fd_idle(GetStatusReasonCode::CancelUpdate);
-                }
-                Ok(bytes)
-            }
+            Ok(bytes) => Ok(bytes),
             Err(_) => {
                 generate_failure_response(payload, PldmBaseCompletionCode::InvalidLength as u8)
             }
@@ -2151,6 +2150,90 @@ mod tests {
         // The cancelled request is gone: a late UA response to it must be
         // rejected by handle_response's Sent + instance-id guard.
         assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
+    }
+
+    fn fd_ctx_in(
+        state: FirmwareDeviceState,
+        req_state: FdReqState,
+    ) -> FirmwareDeviceContext<'static, TestFdOps> {
+        let mut fd_ctx = new_test_fd_ctx();
+        fd_ctx.internal.set_fd_state(state);
+        fd_ctx.internal.set_fd_req(
+            req_state,
+            false,
+            None,
+            Some(0x02),
+            Some(FwUpdateCmd::RequestFirmwareData as u8),
+            Some(0),
+        );
+        fd_ctx
+    }
+
+    fn get_status(fd_ctx: &mut FirmwareDeviceContext<'static, TestFdOps>) -> GetStatusResponse {
+        let mut buffer = [0u8; 256];
+        GetStatusRequest::new(0x0B, PldmMsgType::Request)
+            .encode(&mut buffer)
+            .unwrap();
+        fd_ctx.get_status_rsp(&mut buffer).unwrap();
+        GetStatusResponse::decode(&buffer).unwrap()
+    }
+
+    #[test]
+    fn test_cancel_update_from_every_update_mode_state() {
+        for state in [
+            FirmwareDeviceState::LearnComponents,
+            FirmwareDeviceState::ReadyXfer,
+            FirmwareDeviceState::Download,
+            FirmwareDeviceState::Verify,
+            FirmwareDeviceState::Apply,
+        ] {
+            let req_state = match state {
+                FirmwareDeviceState::LearnComponents | FirmwareDeviceState::ReadyXfer => {
+                    FdReqState::Unused
+                }
+                _ => FdReqState::Sent,
+            };
+            let mut fd_ctx = fd_ctx_in(state, req_state);
+            let mut buffer = [0u8; 256];
+            CancelUpdateRequest::new(0x07, PldmMsgType::Request)
+                .encode(&mut buffer)
+                .unwrap();
+
+            let len = fd_ctx.cancel_update_rsp(&mut buffer).unwrap();
+            let resp = CancelUpdateResponse::decode(&buffer[..len]).unwrap();
+            assert_eq!(resp.completion_code, PldmBaseCompletionCode::Success as u8);
+            assert_eq!(fd_ctx.internal.get_fd_state(), FirmwareDeviceState::Idle);
+            assert_eq!(
+                fd_ctx.internal.get_fd_reason(),
+                Some(GetStatusReasonCode::CancelUpdate)
+            );
+            assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
+            assert_eq!(
+                get_status(&mut fd_ctx).aux_state,
+                AuxState::IdleLearnComponentsReadXfer as u8
+            );
+        }
+    }
+
+    #[test]
+    fn test_cancel_update_component_drops_request() {
+        let mut fd_ctx = fd_ctx_in(FirmwareDeviceState::Download, FdReqState::Sent);
+        let mut buffer = [0u8; 256];
+        CancelUpdateComponentRequest::new(0x08, PldmMsgType::Request)
+            .encode(&mut buffer)
+            .unwrap();
+
+        fd_ctx.cancel_update_component_rsp(&mut buffer).unwrap();
+        assert_eq!(buffer[3], PldmBaseCompletionCode::Success as u8);
+        assert_eq!(
+            fd_ctx.internal.get_fd_state(),
+            FirmwareDeviceState::ReadyXfer
+        );
+        assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
+        assert_eq!(
+            get_status(&mut fd_ctx).aux_state,
+            AuxState::IdleLearnComponentsReadXfer as u8
+        );
     }
 
     // Sends one ActivatePendingComponentImage request and returns the response
