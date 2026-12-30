@@ -1125,10 +1125,15 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
             return Err(MsgHandlerError::FdInitiatorModeError);
         }
 
-        let mut res = VerifyResult::default();
-        if !self.internal.is_fd_req_complete() {
+        let result = if self.internal.is_fd_req_complete() {
+            // T2 retry of a VerifyComplete the UA has not answered: resend
+            // the result the callback returned, not a default.
+            self.internal
+                .get_fd_req_result()
+                .ok_or(MsgHandlerError::FdInitiatorModeError)?
+        } else {
             let mut progress_percent = ProgressPercent::default();
-            res = self
+            let res = self
                 .ops
                 .verify(&self.internal.get_component(), &mut progress_percent)
                 .map_err(MsgHandlerError::FdOps)?;
@@ -1141,11 +1146,14 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
                 // doing nothing and wait for the next call
                 return Ok(0);
             }
-        }
+            res as u8
+        };
 
         let instance_id = self.internal.alloc_next_instance_id().unwrap();
-        let verify_complete_req =
-            VerifyCompleteRequest::new(instance_id, PldmMsgType::Request, res);
+        let verify_complete_req = VerifyCompleteRequest {
+            verify_result: result,
+            ..VerifyCompleteRequest::new(instance_id, PldmMsgType::Request, VerifyResult::default())
+        };
 
         // Encode the request message
         let msg_len = verify_complete_req
@@ -1155,7 +1163,7 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
         self.internal.set_fd_req(
             FdReqState::Sent,
             true,
-            Some(res as u8),
+            Some(result),
             Some(instance_id),
             Some(FwUpdateCmd::VerifyComplete as u8),
             Some(self.ops.now()),
@@ -1169,10 +1177,15 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
             return Err(MsgHandlerError::FdInitiatorModeError);
         }
 
-        let mut res = ApplyResult::default();
-        if !self.internal.is_fd_req_complete() {
+        let result = if self.internal.is_fd_req_complete() {
+            // T2 retry of an ApplyComplete the UA has not answered: resend
+            // the result the callback returned, not a default.
+            self.internal
+                .get_fd_req_result()
+                .ok_or(MsgHandlerError::FdInitiatorModeError)?
+        } else {
             let mut progress_percent = ProgressPercent::default();
-            res = self
+            let res = self
                 .ops
                 .apply(&self.internal.get_component(), &mut progress_percent)
                 .map_err(MsgHandlerError::FdOps)?;
@@ -1185,16 +1198,20 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
                 // doing nothing and wait for the next call
                 return Ok(0);
             }
-        }
+            res as u8
+        };
 
         // Allocate the next instance ID
         let instance_id = self.internal.alloc_next_instance_id().unwrap();
-        let apply_complete_req = ApplyCompleteRequest::new(
-            instance_id,
-            PldmMsgType::Request,
-            res,
-            ComponentActivationMethods(0),
-        );
+        let apply_complete_req = ApplyCompleteRequest {
+            apply_result: result,
+            ..ApplyCompleteRequest::new(
+                instance_id,
+                PldmMsgType::Request,
+                ApplyResult::default(),
+                ComponentActivationMethods(0),
+            )
+        };
         // Encode the request message
         let msg_len = apply_complete_req
             .encode(_payload)
@@ -1203,7 +1220,7 @@ impl<'a, O: FdOps> FirmwareDeviceContext<'a, O> {
         self.internal.set_fd_req(
             FdReqState::Sent,
             true,
-            Some(res as u8),
+            Some(result),
             Some(instance_id),
             Some(FwUpdateCmd::ApplyComplete as u8),
             Some(self.ops.now()),
@@ -2151,6 +2168,56 @@ mod tests {
         // The cancelled request is gone: a late UA response to it must be
         // rejected by handle_response's Sent + instance-id guard.
         assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
+    }
+
+    // Puts the FD in `state` with a successful `command` request whose T2
+    // retry time has elapsed, while T1 has not.
+    fn fd_ctx_awaiting_retry(
+        state: FirmwareDeviceState,
+        command: FwUpdateCmd,
+    ) -> FirmwareDeviceContext<'static, TestFdOps> {
+        let mut fd_ctx = new_test_fd_ctx();
+        fd_ctx.internal.set_fd_state(state);
+        fd_ctx.internal.set_fd_req(
+            FdReqState::Sent,
+            true,
+            Some(0),
+            Some(0),
+            Some(command as u8),
+            Some(0),
+        );
+        fd_ctx.set_fd_t1_ts();
+        fd_ctx
+    }
+
+    #[test]
+    fn test_verify_complete_retry_resends_saved_result() {
+        let mut fd_ctx =
+            fd_ctx_awaiting_retry(FirmwareDeviceState::Verify, FwUpdateCmd::VerifyComplete);
+        let mut buffer = [0u8; 256];
+
+        let len = fd_ctx.fd_progress(&mut buffer).unwrap();
+        let req = VerifyCompleteRequest::decode(&buffer[..len]).unwrap();
+        assert_eq!(req.verify_result, VerifyResult::VerifySuccess as u8);
+        assert_eq!(
+            fd_ctx.internal.get_fd_req_result(),
+            Some(VerifyResult::VerifySuccess as u8)
+        );
+    }
+
+    #[test]
+    fn test_apply_complete_retry_resends_saved_result() {
+        let mut fd_ctx =
+            fd_ctx_awaiting_retry(FirmwareDeviceState::Apply, FwUpdateCmd::ApplyComplete);
+        let mut buffer = [0u8; 256];
+
+        let len = fd_ctx.fd_progress(&mut buffer).unwrap();
+        let req = ApplyCompleteRequest::decode(&buffer[..len]).unwrap();
+        assert_eq!(req.apply_result, ApplyResult::ApplySuccess as u8);
+        assert_eq!(
+            fd_ctx.internal.get_fd_req_result(),
+            Some(ApplyResult::ApplySuccess as u8)
+        );
     }
 
     // Sends one ActivatePendingComponentImage request and returns the response
