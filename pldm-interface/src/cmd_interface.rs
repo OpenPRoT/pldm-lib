@@ -152,11 +152,12 @@ impl<'a, O: FdOps> CmdInterface<'a, O> {
             return Err(MsgHandlerError::NotReady);
         }
 
-        self.busy.store(true, Ordering::SeqCst);
-
-        // Get the pldm payload from msg_buf
-        let payload = &mut msg_buf[PLDM_MSG_OFFSET..];
+        // Get the pldm payload from msg_buf. This rejects a buffer too short
+        // for the MCTP and PLDM headers and an MCTP message that is not PLDM.
+        let payload = extract_pldm_msg(msg_buf).map_err(MsgHandlerError::Util)?;
         let reserved_len = PLDM_MSG_OFFSET;
+
+        self.busy.store(true, Ordering::SeqCst);
 
         let (pldm_type, cmd_opcode) = match self.preprocess_request(payload) {
             Ok(result) => result,
@@ -179,9 +180,9 @@ impl<'a, O: FdOps> CmdInterface<'a, O> {
         let resp_len = match pldm_type {
             PldmSupportedType::Base => self.process_control_cmd(cmd_opcode, payload),
             PldmSupportedType::FwUpdate => self.process_fw_update_cmd(cmd_opcode, payload),
-            _ => {
-                unreachable!()
-            }
+            // A type the integrator advertises but this crate has no
+            // handler for.
+            _ => generate_failure_response(payload, PldmBaseCompletionCode::InvalidPldmType as u8),
         };
 
         self.busy.store(false, Ordering::SeqCst);

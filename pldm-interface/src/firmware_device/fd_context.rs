@@ -2153,6 +2153,75 @@ mod tests {
         assert_eq!(fd_ctx.internal.get_fd_req().state, FdReqState::Unused);
     }
 
+    #[test]
+    fn test_responder_rejects_short_and_non_pldm_messages() {
+        use crate::cmd_interface::CmdInterface;
+        use crate::control_context::ProtocolCapability;
+        use pldm_common::error::UtilError;
+        use pldm_common::message::control::GetTidRequest;
+        use pldm_common::protocol::base::{PldmControlCmd, PldmSupportedType};
+
+        let cmds = [PldmControlCmd::GetTid as u8];
+        let caps = [ProtocolCapability::new(PldmSupportedType::Base, "1.1.0", &cmds).unwrap()];
+        let mut cmd = CmdInterface::new(&caps, new_test_fd_ctx());
+
+        // Too short for the MCTP and PLDM headers, including empty.
+        for len in 0..4 {
+            let mut msg_buf = [0x01u8; 4];
+            assert!(matches!(
+                cmd.handle_responder_msg(&mut msg_buf[..len]),
+                Err(MsgHandlerError::Util(UtilError::InvalidMctpPayloadLength))
+            ));
+        }
+
+        // A well-formed GetTID request behind an MCTP type that is not PLDM.
+        let mut msg_buf = [0u8; 64];
+        GetTidRequest::new(0x01, PldmMsgType::Request)
+            .encode(&mut msg_buf[1..])
+            .unwrap();
+        msg_buf[0] = 0x7E;
+        assert!(matches!(
+            cmd.handle_responder_msg(&mut msg_buf),
+            Err(MsgHandlerError::Util(UtilError::InvalidMctpMsgType))
+        ));
+
+        // The rejections left the handler free to answer the next request.
+        msg_buf[0] = 0x01;
+        let len = cmd.handle_responder_msg(&mut msg_buf).unwrap();
+        assert!(len > PLDM_FAILURE_RESP_LEN);
+        assert_eq!(msg_buf[4], PldmBaseCompletionCode::Success as u8);
+    }
+
+    #[test]
+    fn test_responder_answers_advertised_type_without_handler() {
+        use crate::cmd_interface::CmdInterface;
+        use crate::control_context::ProtocolCapability;
+        use pldm_common::protocol::base::PldmSupportedType;
+
+        // GetPDR (0x51) under PLDM Type 2, which this crate does not dispatch.
+        let cmds = [0x51];
+        let caps = [ProtocolCapability::new(PldmSupportedType::Platform, "1.2.0", &cmds).unwrap()];
+        let mut cmd = CmdInterface::new(&caps, new_test_fd_ctx());
+
+        let mut msg_buf = [0u8; 64];
+        msg_buf[0] = 0x01;
+        PldmMsgHeader::new(
+            0x05,
+            PldmMsgType::Request,
+            PldmSupportedType::Platform,
+            0x51,
+        )
+        .encode(&mut msg_buf[1..])
+        .unwrap();
+
+        let len = cmd.handle_responder_msg(&mut msg_buf).unwrap();
+        assert_eq!(len, 1 + PLDM_FAILURE_RESP_LEN);
+        let resp_header = PldmMsgHeader::decode(&msg_buf[1..]).unwrap();
+        assert!(!resp_header.is_request());
+        assert_eq!(resp_header.instance_id(), 0x05);
+        assert_eq!(msg_buf[4], PldmBaseCompletionCode::InvalidPldmType as u8);
+    }
+
     // Sends one ActivatePendingComponentImage request and returns the response
     // length, completion code and estimated time.
     fn activate_pending_component_image(ops: &'static TestFdOps) -> (usize, u8, u16) {
