@@ -131,7 +131,7 @@ impl<'a, O: FdOps> CmdInterface<'a, O> {
     ) -> Result<Option<usize>, MsgHandlerError> {
         let payload = construct_mctp_pldm_msg(msg_buf).map_err(MsgHandlerError::Util)?;
         let pldm_len = self.fd_ctx.fd_progress(payload)?;
-        Ok((pldm_len > 0).then_some(pldm_len))
+        Ok((pldm_len > 0).then_some(PLDM_MSG_OFFSET + pldm_len))
     }
 
     /// Process a received FD-initiated PLDM response from `msg_buf`.
