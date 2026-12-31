@@ -215,10 +215,13 @@ impl FdInternal {
             return None;
         }
 
-        let comp_image_size = self.update_comp.comp_image_size.unwrap_or(0);
-        if requested_offset > comp_image_size
-            || requested_offset + requested_length
-                > comp_image_size + PLDM_FWUP_MAX_PADDING_SIZE as u32
+        // The image size comes from the UA, so add in u64 where neither sum
+        // can overflow.
+        let comp_image_size = u64::from(self.update_comp.comp_image_size.unwrap_or(0));
+        let offset = u64::from(requested_offset);
+        if offset > comp_image_size
+            || offset + u64::from(requested_length)
+                > comp_image_size + PLDM_FWUP_MAX_PADDING_SIZE as u64
         {
             return None;
         }
@@ -372,4 +375,42 @@ pub struct VerifyState {
 #[derive(Debug, Default)]
 pub struct ApplyState {
     pub progress_percent: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn downloading(comp_image_size: u32) -> FdInternal {
+        let mut internal = FdInternal::default();
+        internal.set_fd_state(FirmwareDeviceState::Download);
+        internal.set_component(&FirmwareComponent {
+            comp_image_size: Some(comp_image_size),
+            ..Default::default()
+        });
+        internal
+    }
+
+    #[test]
+    fn download_chunk_largest_image_size() {
+        // Adding the padding to the image size overflowed u32.
+        let internal = downloading(u32::MAX);
+        assert_eq!(internal.get_fd_download_chunk(0, 32), Some((0, 32)));
+        assert_eq!(
+            internal.get_fd_download_chunk(u32::MAX, 32),
+            Some((u32::MAX, 32))
+        );
+    }
+
+    #[test]
+    fn download_chunk_rejects_length_past_image() {
+        // offset + length overflowed u32 and wrapped below the image size.
+        let internal = downloading(0x1000);
+        assert_eq!(internal.get_fd_download_chunk(0x1000, u32::MAX), None);
+        assert_eq!(
+            internal.get_fd_download_chunk(0x1000, 32),
+            Some((0x1000, 32))
+        );
+        assert_eq!(internal.get_fd_download_chunk(0x1000, 33), None);
+    }
 }
